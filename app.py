@@ -11,7 +11,7 @@ from collections import defaultdict
 # STL Model: Load + Normalize + Extract Edges
 # ----------------------------
 class STLModel:
-    def __init__(self, filepath, target_size=2.0):
+    def __init__(self, filepath, target_size=5.0):
         self.mesh = mesh.Mesh.from_file(filepath)
         self.edges = self._normalize_and_extract_edges(target_size)
 
@@ -209,9 +209,9 @@ class App:
         self.screen = pygame.display.set_mode((self.WIDTH, self.HEIGHT))
         self.clock = pygame.time.Clock()
 
-        filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "queen.stl")
+        filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "sphere.stl")
         if not os.path.isfile(filepath):
-            print("❌ STL file not found:", filepath)
+            print( "STL file not found:", filepath)
             sys.exit(1)
 
         self.model = STLModel(filepath)
