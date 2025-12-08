@@ -6,6 +6,7 @@ import os
 import numpy as np
 from stl import mesh
 from collections import defaultdict
+from picamera2 import Picamera2
 
 # ----------------------------
 # STL Model: Load + Normalize + Extract Edges
@@ -62,8 +63,11 @@ class WireframeRenderer:
 
     def project(self, p):
         x, y, z = p
+        if z + self.distance <= 0:
+            return None
         factor = self.scale / (z + self.distance)
         return int(self.width / 2 + x * factor), int(self.height / 2 - y * factor)
+
 
     def draw(self, screen, edges, angle_x, angle_y):
         screen.fill((0, 0, 0))  # true black background
@@ -80,56 +84,66 @@ class WireframeRenderer:
         for p1, p2 in edges:
             p1_rot = self.rotate(p1, angle_x, angle_y)
             p2_rot = self.rotate(p2, angle_x, angle_y)
+            
             p1_proj = self.project(p1_rot)
             p2_proj = self.project(p2_rot)
 
+            # Skip edges that are behind the camera
+            if p1_proj is None or p2_proj is None:
+                continue
+
             # Aberration: red-blue shadow lines slightly offset
+            offset = 1
             pygame.draw.line(screen, (0, 80, 255), (p1_proj[0] - offset, p1_proj[1]), (p2_proj[0] - offset, p2_proj[1]), 2)
             pygame.draw.line(screen, (0, 255, 80), (p1_proj[0] + offset, p1_proj[1]), (p2_proj[0] + offset, p2_proj[1]), 2)
 
             # Glow layers
+            t = pygame.time.get_ticks() * 0.005
+            glow_intensity = 180 + int(50)  # could use math.sin(t) for pulse
+            glow_color = (0, glow_intensity, 180)
             pygame.draw.line(screen, glow_color, p1_proj, p2_proj, 3)
             pygame.draw.line(screen, glow_color, p1_proj, p2_proj, 2)
 
             # Core line
+            core_color = (0, 255, 255)
             pygame.draw.line(screen, core_color, p1_proj, p2_proj, 1)
-
-        # Animated scanlines
-        # scan_offset = int((pygame.time.get_ticks() * 0.1) % 4)
-        # for y in range(scan_offset, self.height, 4):
-        #     pygame.draw.line(screen, (0, 40, 40), (0, y), (self.width, y), 1)
 
 
 # ----------------------------
 # Head Tracker: OpenCV face tracking
 # ----------------------------
+
+
 class HeadTracker:
     def __init__(self):
-        self.face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        self.profile_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
-        self.cap = cv2.VideoCapture(0)
+        self.face_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        )
+        self.profile_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_profileface.xml"
+        )
+
+        # Initialize Picamera2
+        self.picam2 = Picamera2()
+        self.picam2.start()
+
         self.last_angle_x = 0
         self.last_angle_y = 0
-        self.last_x = 0
-        self.last_y = 0
+        self.last_w = None
         self.MIN_FACE_SIZE = 200
         self.REAL_FACE_WIDTH = 16.0
         self.FOCAL_LENGTH = 500.0
-        self.MAX_ANGLE = math.pi / 2
-        self.NEAR_DIST = 5
-        self.FAR_DIST = 30
-        self.last_w = None
 
     def get_angles(self):
-        ret, frame = self.cap.read()
-        if not ret:
-            return self.last_angle_x, self.last_angle_y, frame, False
+        frame = self.picam2.capture_array()  # NumPy array
+        if frame is None:
+            return self.last_angle_x, self.last_angle_y, None, False
 
-        # Flip the frame horizontally to create a mirror effect
+        # Flip for mirror effect
         frame = cv2.flip(frame, 1)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        
-        # Cascade classifiers for face detection
+
+        # Detect faces
         faces = self.face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
         if len(faces) == 0:
             faces = self.profile_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
@@ -137,65 +151,48 @@ class HeadTracker:
         faces = [f for f in faces if f[2] > self.MIN_FACE_SIZE and f[3] > self.MIN_FACE_SIZE]
 
         if len(faces) > 0:
-            (x, y, w, h) = faces[0]
-            
-            # Smooth the face width to prevent distance jitter
-            # helps keep the stl render from freaking out
+            x, y, w, h = faces[0]
+
+            # Smooth the face width
             if self.last_w is None:
                 self.last_w = w
             else:
-                self.last_w = self.last_w * 0.9 + w * 0.1 
+                self.last_w = self.last_w * 0.9 + w * 0.1
 
-            # Calculate distance based on the new, smoothed width
             distance_cm = (self.REAL_FACE_WIDTH * self.FOCAL_LENGTH) / self.last_w
-            
-            # Calculate the center of the face in pixel coordinates
+
             cx = x + w / 2
             cy = y + h / 2
-
-            # Calculate the horizontal and vertical pixel offset from the screen center
             screen_center_x = frame.shape[1] / 2
             screen_center_y = frame.shape[0] / 2
-            
-            # Use a small dead zone to ignore minor jitters
-            dead_zone_x = 20 # pixels
-            dead_zone_y = 20 # pixels
-            
+
+            dead_zone_x = 20
+            dead_zone_y = 20
             pixel_offset_x = cx - screen_center_x
             pixel_offset_y = screen_center_y - cy
 
             if abs(pixel_offset_x) < dead_zone_x:
-                pixel_offset_x = 0 
+                pixel_offset_x = 0
             if abs(pixel_offset_y) < dead_zone_y:
                 pixel_offset_y = 0
-                
+
             real_world_offset_x = pixel_offset_x * distance_cm / self.FOCAL_LENGTH
             real_world_offset_y = pixel_offset_y * distance_cm / self.FOCAL_LENGTH
 
-            # Calculate the rotation angles using atan (parallax effect), but
-            # scale it because it's still too much for some reason
-            target_angle_y = .5 * math.atan(real_world_offset_x / distance_cm)
-            target_angle_x = .5 * math.atan(real_world_offset_y / distance_cm)
-            
-            # To make the object follow the face, we should be rotating in the
-            # opposite direction.
-            # target_angle_y = -math.atan(pixel_offset_x / self.FOCAL_LENGTH)
-            # target_angle_x = -math.atan(pixel_offset_y / self.FOCAL_LENGTH)
+            target_angle_y = 0.5 * math.atan(real_world_offset_x / distance_cm)
+            target_angle_x = 0.5 * math.atan(real_world_offset_y / distance_cm)
 
             cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-            
-            # Return the stable target angles, not the unstable deltas
+
             self.last_angle_x = target_angle_x
             self.last_angle_y = target_angle_y
-            
+
             return target_angle_x, target_angle_y, frame, True
 
-        # If no face is detected, we should return the last known good angles
-        # and not update them to 0, so that the model 'freezes' in place
         return self.last_angle_x, self.last_angle_y, frame, False
 
     def release(self):
-        self.cap.release()
+        self.picam2.stop()
         cv2.destroyAllWindows()
 
 
